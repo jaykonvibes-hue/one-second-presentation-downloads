@@ -1,0 +1,211 @@
+name: Build Release Installers
+
+# Builds the Windows and macOS installers for a release and publishes them on
+# this (public) repository's release.  Public repositories get free GitHub
+# Actions minutes, including macOS.
+#
+# The app's source code lives in a private repository.  It is fetched with the
+# read-only SOURCE_REPO_TOKEN secret and is never published here: only the
+# finished installers are uploaded.
+#
+# Start a build by pushing a tag (e.g. v1.2.7) to this repository, or run the
+# workflow by hand with the tag name.  The tag must exist in the source repo.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (must exist in the source repository)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: jaykonvibes-hue/one-second-presentation
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Fetch app source (private, read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Python dependencies and offline speech models
+        shell: pwsh
+        working-directory: src
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install -r requirements.txt
+          New-Item -ItemType Directory -Force -Path backend\data\models | Out-Null
+          python -c "from faster_whisper import download_model; download_model('base.en', cache_dir='backend/data/models'); download_model('tiny.en', cache_dir='backend/data/models')"
+
+      - name: Build frontend
+        shell: pwsh
+        working-directory: src/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Runtime DLLs
+        shell: pwsh
+        working-directory: src
+        run: |
+          New-Item -ItemType Directory -Force -Path runtime_redist | Out-Null
+          $sys32 = Join-Path $env:WINDIR "System32"
+          foreach ($pat in @("msvcp140*.dll", "vcruntime140*.dll", "vcomp140.dll")) {
+            Get-ChildItem -Path $sys32 -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item $_.FullName -Destination "runtime_redist\" -Force
+              if ($_.Name -like "vcruntime*.dll") { Copy-Item $_.FullName -Destination "$($env:pythonLocation)\" -Force }
+            }
+          }
+
+      - name: Launcher and installer
+        shell: pwsh
+        working-directory: src
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /target:winexe /out:"OneSecondPresentation.exe" /win32icon:"app.ico" "launcher.cs"
+          if ($LASTEXITCODE -ne 0) { throw "csc failed" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist_installer | Out-Null
+          & $iscc "/DMyPythonCore=$($env:pythonLocation)" OneSecondPresentation.iss | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $exe = Get-ChildItem dist_installer\*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "::notice title=Windows installer::$($exe.Name) $($exe.Length) bytes sha256=$hash"
+          Add-Content -Path $env:GITHUB_ENV -Value "BUILT_EXE=$($exe.FullName)"
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "src\RELEASE_NOTES_$($env:TAG).md"
+          if (-not (Test-Path $notes)) { Set-Content -Path $notes -Value "Desktop installers for One Second Presentation (1SP) $($env:TAG)." -Encoding utf8 }
+          gh release view $env:TAG --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --repo "${{ github.repository }}" --title "One Second Presentation $($env:TAG)" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) {
+              # Another job may have created it at the same moment.
+              gh release view $env:TAG --repo "${{ github.repository }}" *> $null
+              if ($LASTEXITCODE -ne 0) { throw "release create failed" }
+            }
+          }
+          gh release upload $env:TAG "$($env:BUILT_EXE)" --clobber --repo "${{ github.repository }}"
+          if ($LASTEXITCODE -ne 0) { throw "upload failed" }
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Fetch app source (private, read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build frontend
+        working-directory: src/frontend
+        run: npm ci && npm run build
+
+      - name: Build .app and .dmg
+        working-directory: src
+        env:
+          ONESEC_TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          chmod +x packaging/macos/build_mac_dmg.sh
+          PYTHON_BIN="$(which python3)" ./packaging/macos/build_mac_dmg.sh > "$RUNNER_TEMP/mac_build.log" 2>&1 || {
+            echo "::error title=Mac build failed (${{ matrix.arch }})::$(grep -i -E 'error|traceback' "$RUNNER_TEMP/mac_build.log" | tail -n 5 | tr '\n' ' ' | cut -c1-900)"
+            tail -n 60 "$RUNNER_TEMP/mac_build.log"
+            exit 1
+          }
+          tail -n 5 "$RUNNER_TEMP/mac_build.log"
+
+      - name: Fetch the latest startup check script
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: tools
+          sparse-checkout: packaging/macos/smoke_test_app.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Check the app starts
+        working-directory: src
+        run: |
+          SMOKE="$GITHUB_WORKSPACE/tools/packaging/macos/smoke_test_app.sh"
+          chmod +x "$SMOKE"
+          set +e
+          "$SMOKE" "dist/One Second Presentation.app" "$RUNNER_TEMP/smoke"
+          rc=$?
+          while IFS= read -r line; do echo "::notice title=Mac startup check (${{ matrix.arch }})::$line"; done < "$RUNNER_TEMP/smoke/summary.txt"
+          if [ $rc -ne 0 ]; then
+            for f in "$RUNNER_TEMP"/smoke/logs_full_app/OneSecondPresentation_backend.log "$RUNNER_TEMP"/smoke/backend_only_stdout.log; do
+              [ -f "$f" ] && echo "::error title=Mac startup log (${{ matrix.arch }})::$(tail -n 15 "$f" | tr '\n' ' ' | cut -c1-900)"
+            done
+            echo "::error title=Mac startup check failed (${{ matrix.arch }})::Installer not published"
+          fi
+          exit $rc
+
+      - name: Publish
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="RELEASE_NOTES_${TAG}.md"
+          [ -f "$NOTES" ] || printf 'Desktop installers for One Second Presentation (1SP) %s.\n' "$TAG" > "$NOTES"
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "One Second Presentation $TAG" --notes-file "$NOTES" \
+              || gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null
+          fi
+          for f in dist_installer/*.dmg; do
+            shasum -a 256 "$f" | sed 's/^/::notice title=Mac installer::/'
+          done
+          gh release upload "$TAG" dist_installer/*.dmg --clobber --repo "${{ github.repository }}"
